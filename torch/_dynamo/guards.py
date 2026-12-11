@@ -17,7 +17,6 @@ program state, tensor properties, or control flow.
 
 from __future__ import annotations
 
-import ast
 import builtins
 import collections
 import contextlib
@@ -40,50 +39,28 @@ import traceback
 import types
 import warnings
 import weakref
-from contextlib import contextmanager
 from copy import deepcopy
 from inspect import currentframe
 from typing import Any, cast, LiteralString, NamedTuple, NoReturn, TYPE_CHECKING
-from typing_extensions import TypeAliasType, TypeVar
+from typing_extensions import TypeVar
 from weakref import ReferenceType
 
 import torch
 import torch.overrides
 import torch.utils._device
-from torch._C._dynamo.eval_frame import (
-    _invalidate_cache_entry,
-    _update_diff_guard_root_manager,
-    code_framelocals_names,
-)
+from torch._C._dynamo.eval_frame import _invalidate_cache_entry, code_framelocals_names
 from torch._C._dynamo.guards import (
     check_obj_id,
     check_type_id,
-    ClosureGuardAccessor,
-    CodeGuardAccessor,
     dict_version,
-    DictGetItemGuardAccessor,
     DictGuardManager,
-    FuncDefaultsGuardAccessor,
-    FuncKwDefaultsGuardAccessor,
-    GetAttrGuardAccessor,
-    GetGenericDictGuardAccessor,
-    GuardAccessor,
-    GuardDebugInfo,
     GuardManager,
     install_no_tensor_aliasing_guard,
     install_object_aliasing_guard,
     install_storage_overlap_partition_guard,
     install_storage_overlapping_guard,
     install_symbolic_shape_guard,
-    LeafGuard,
-    ORDERED_DICT_ORDER_MATCH,
     profile_guard_manager,
-    RelationalGuard,
-    RootGuardManager,
-    TupleGetItemGuardAccessor,
-    TypeDictGuardAccessor,
-    TypeGuardAccessor,
-    TypeMROGuardAccessor,
 )
 from torch._C._functorch import (
     get_unwrapped,
@@ -110,9 +87,10 @@ from torch._dynamo._guard_check_specs import (
     skip_guard_check_spec,
     unsupported_guard_check_spec,
 )
-from torch._dynamo._guard_source_lookup import (
-    _GuardSourceLookupError,
-    _raise_if_unavailable_guard_source,
+from torch._dynamo._guard_codegen import build_guard_function
+from torch._dynamo._guard_manager_wrapper import (
+    DeletedGuardManagerWrapper,
+    GuardManagerWrapper,
 )
 from torch._dynamo._guards_pickle_support import (
     _FAKE_TENSOR_OWNED_ATTRIBUTES,
@@ -121,6 +99,10 @@ from torch._dynamo._guards_pickle_support import (
     _live_builtins,
     _NN_MODULE_STATE_ATTRS,
     _pickles_from_dict,
+)
+from torch._dynamo._recompile_reasons import (
+    get_guard_fail_reason_helper,
+    strip_local_scope,
 )
 from torch._dynamo.package import _Missing, _PRUNED_VALUE_PID, SerializedCode
 from torch._dynamo.source import (
@@ -142,7 +124,6 @@ from torch._dynamo.utils import (
 )
 from torch._guards import (
     CompileContext,
-    CompileId,
     DuplicateInputs,
     Guard,
     GuardBuilderBase,
@@ -175,10 +156,9 @@ from torch.fx.experimental.symbolic_shapes import (
     SYMPY_INTERP,
 )
 from torch.utils import _pytree as pytree
-from torch.utils._indented_buffer import IndentedBuffer
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._traceback import format_frame, report_compile_source_on_error
+from torch.utils._traceback import format_frame
 from torch.utils.weak import TensorWeakRef
 
 from . import config, convert_frame, exc
@@ -253,7 +233,6 @@ from .utils import (
     get_current_stream,
     get_torch_function_mode_stack,
     get_torch_function_mode_stack_at,
-    guard_failures,
     InvalidOrderedDict,
     istype,
     key_is_id,
@@ -262,7 +241,6 @@ from .utils import (
     list_reverseiterator_len,
     normalize_count_iter,
     normalize_range_iter,
-    orig_code_map,
     set_getitem,
     tuple_iterator_getitem,
     tuple_iterator_len,
@@ -294,10 +272,6 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 log = logging.getLogger(__name__)
 guards_log = torch._logging.getArtifactLogger(__name__, "guards")
-recompiles_log = torch._logging.getArtifactLogger(__name__, "recompiles")
-recompiles_verbose_log = torch._logging.getArtifactLogger(
-    __name__, "recompiles_verbose"
-)
 verbose_guards_log = torch._logging.getArtifactLogger(__name__, "verbose_guards")
 
 
@@ -424,17 +398,6 @@ def _has_no_tangent(value: object) -> bool:
     return not _has_tangent(value)
 
 
-dunder_attrs_assumed_constants = (
-    "__defaults__",
-    "__kwdefaults__",
-    "__code__",
-    "__closure__",
-    "__annotations__",
-    "__func__",
-    "__mro__",
-)
-
-
 def get_framelocals_idx(code: types.CodeType, var_name: str) -> int:
     # Refer to index in the frame's localsplus directly.
     # NOTE: name order for a code object doesn't change.
@@ -448,537 +411,6 @@ def get_framelocals_idx(code: types.CodeType, var_name: str) -> int:
         len(framelocals_names_reversed) - framelocals_names_reversed.index(var_name) - 1
     )
     return framelocals_idx
-
-
-class IndentedBufferWithPrefix(IndentedBuffer):
-    def prefix(self) -> str:
-        return "| " * (self._indent * self.tabwidth)
-
-    def writeline(self, line: str, skip_prefix: bool = False) -> None:  # type: ignore[override]
-        if skip_prefix:
-            super().writeline(line)
-        else:
-            super().writeline("+- " + line)
-
-
-class GuardManagerWrapper:
-    """
-    A helper class that contains the root guard manager. An instance of this
-    class is stored in the Dynamo cache entry, so that the cache entry can
-    access the RootGuardManager stored in the "root" attribute and directly call
-    the check_nopybind from C++.
-    """
-
-    def __init__(
-        self,
-        root: RootGuardManager | None = None,
-        local_state: Any | None = None,
-    ) -> None:
-        if root is None:
-            self.root = RootGuardManager()
-        else:
-            self.root = root
-
-        if local_state is not None:
-            self.root.set_local_state(local_state)
-
-        self.diff_guard_root: RootGuardManager | None = None
-        self.closure_vars: dict[str, Any] | None = None
-        self.args: list[str] | None = None
-        self.code_parts: list[str] = []
-        self.verbose_code_parts: list[str] | None = None
-        self.global_scope: dict[str, Any] | None = None
-        self.guard_fail_fn: Callable[[GuardFail], None] | None = None
-        # Set when the guard manager is cached, to find its cache entry.
-        self.code_ref: ReferenceType[types.CodeType] | None = None
-        self.id_matched_objs: dict[str, ReferenceType[object]] = {}
-        self.no_tensor_aliasing_sources: list[Source] = []
-
-        # A relational guard spanning several inputs is attached to each of
-        # them, and the copies share their verbose code parts, so key on those.
-        self.printed_relational_guards: set[tuple[str, ...]] = set()
-
-        self.diff_guard_sources: OrderedSet[str] = OrderedSet()
-
-    @contextmanager
-    def _preserve_printed_relational_guards(self) -> Generator[None, None, None]:
-        self.printed_relational_guards = set()
-        try:
-            yield
-        finally:
-            self.printed_relational_guards = set()
-
-    # TODO: clarify what fn and attributes guard manager has to get the right things here
-    def collect_diff_guard_sources(self) -> OrderedSet[str]:
-        # At the time of finalize, we have only marked guard managers with
-        # TENSOR_MATCH guards as diff guard managers. So, we do a tree traversal
-        # and collect all the nodes in the tree (branches) that lead to tensor
-        # guards.
-
-        # After a recompilation, some of guard managers will have a fail_count >
-        # 0, so we collect them as well. Later on, we accumulate the diff guard
-        # sources for all the guard managers.
-
-        def visit_dict_manager(node: DictGuardManager) -> bool:
-            is_diff_guard_node = (
-                node.get_source() in self.diff_guard_sources or node.fail_count() > 0
-            )
-            for _idx, (key_mgr, val_mgr) in sorted(
-                node.get_key_value_managers().items()
-            ):
-                is_diff_guard_node |= visit(key_mgr) | visit(val_mgr)
-
-            if is_diff_guard_node:
-                self.diff_guard_sources.add(node.get_source())
-
-            return is_diff_guard_node
-
-        def visit_manager(node: GuardManager) -> bool:
-            if isinstance(node, DictGuardManager):
-                raise AssertionError(
-                    f"Expected non-DictGuardManager node, got {type(node)}"
-                )
-
-            is_diff_guard_node = (
-                node.get_source() in self.diff_guard_sources or node.fail_count() > 0
-            )
-            for child_mgr in node.get_child_managers():
-                is_diff_guard_node |= visit(child_mgr)
-
-            if is_diff_guard_node:
-                self.diff_guard_sources.add(node.get_source())
-
-            return is_diff_guard_node
-
-        def visit(node: GuardManager) -> bool:
-            if node is None:
-                return False
-            if isinstance(node, DictGuardManager):
-                return visit_dict_manager(node)
-            return visit_manager(node)
-
-        visit(self.root)
-
-        return self.diff_guard_sources
-
-    def finalize(self) -> None:
-        if config.use_recursive_dict_tags_for_guards and justknobs_check(
-            "pytorch/compiler:use_recursive_dict_tags_for_guards"
-        ):
-            self.find_tag_safe_roots()
-        self.prepare_diff_guard_manager()
-
-    def prepare_diff_guard_manager(self) -> None:
-        self.collect_diff_guard_sources()
-        self.populate_diff_guard_manager()
-
-    def find_tag_safe_roots(self) -> None:
-        """
-        Identify ``tag safe nodes`` and ``tag safe roots`` within a guard tree.
-
-        -----------------------------------------------------------------------
-        tag safe node
-        -----------------------------------------------------------------------
-        A *tag safe node* is a ``GuardManager`` whose guarded value satisfies one
-        of the following conditions:
-
-        1. Immutable value - The value is intrinsically immutable according to
-        ``is_immutable_object``. Tensors are considered immutable. To ensure
-        that symbolic guards run, we also check that the GuardManager has no
-        accessors.
-
-        2. Nested tag safe dictionary - The value is a ``dict`` whose keys and
-        values are all tag safe nodes  (checked recursively).  Such dictionaries
-        allow entire nested structures to be skipped once their identity tag
-        matches.
-
-        3. Pure ``nn.Module`` - The value is an ``nn.Module`` whose sole
-        accessor is ``GetGenericDictGuardAccessor``—i.e., it only exposes its
-        ``__dict__`` and nothing else that could mutate between runs.
-
-        A node whose subtree contains a relational guard with no dedicated
-        dict-tag fast path is not tag safe. Relational guards carry state across
-        multiple guarded values, so skipping one side of the relation can turn
-        a real failure into a false positive.
-
-        For every tag safe node, verifying the identity/tag of just the top-level
-        dictionary is enough to guarantee the entire subtree is unchanged, enabling
-        a *fast-path* guard check.
-
-        -----------------------------------------------------------------------
-        tag safe root
-        -----------------------------------------------------------------------
-        A ``tag safe root`` is a tag safe node whose parent is not tag safe.
-        These boundary nodes mark the points where guard evaluation can safely
-        prune traversal: if a tag-safe root's dictionary tag matches, the entire
-        subtree beneath it is skipped.
-
-        One strong requirement for tag safe root is for the guarded object to
-        support weakref. Refer to more details in the Recursive dict tag
-        matching note. In short, we need to save the weakref of the object on
-        first invocation, and check if it is still valid in later iterations, to
-        apply recursive dict tag optimizations. `dict` objects do NOT support
-        weakref. Therefore, as of now, we only mark nn module related guard
-        managers as tag safe roots.
-
-        Algorithm
-        ---------
-        The search runs in post-order traversal
-
-        1. Visit leaves and classify them as tag safe or not.
-        2. Propagate tag-safety upward: a parent dictionary becomes tag safe only if
-        all of its children are already tag-safe.
-        3. Propagate unoptimized relational guards upward so no ancestor can
-        skip a stateful guard in its subtree.
-        4. Propagate tag-safe-rootness upward: if the whole subtree is tag safe,
-        the current node becomes the new tag safe root, otherwise propagate the
-        subtree tag safe roots.
-        5. Collect every tag safe node and, by inspecting parent tags, label the
-        subset that are tag safe roots.
-        """
-
-        def check_tag_safety(
-            node: GuardManager, accepted_accessors: tuple[type[GuardAccessor], ...]
-        ) -> bool:
-            accessors = node.get_accessors()
-            child_mgrs = node.get_child_managers()
-            return all(
-                isinstance(accessor, accepted_accessors) and mgr.is_tag_safe()
-                for accessor, mgr in zip(accessors, child_mgrs)
-            )
-
-        def ordered_dict_tag_safe(node: GuardManager) -> bool:
-            # Subclass type changes do not update dictionary version tags.
-            return (
-                node.get_type_of_guarded_value() is collections.OrderedDict
-                or not any(
-                    isinstance(guard, ORDERED_DICT_ORDER_MATCH)
-                    for guard in node.get_leaf_guards()
-                )
-            )
-
-        def visit_dict_manager(
-            node: DictGuardManager,
-        ) -> tuple[list[GuardManager], bool]:
-            # Just recurse through the key and value dict managers and check if
-            # all of them are tag safe nodes.
-            if not issubclass(node.get_type_of_guarded_value(), dict):
-                raise AssertionError(
-                    f"Expected dict subclass, got {node.get_type_of_guarded_value()}"
-                )
-
-            tag_safe_roots = []
-            has_unoptimized_relational_guard = node.has_unoptimized_relational_guard()
-
-            # Recurse to get the tag safe roots from subtree.
-            for _idx, (key_mgr, val_mgr) in sorted(
-                node.get_key_value_managers().items()
-            ):
-                if key_mgr is not None:
-                    _, child_has_unoptimized_relational_guard = visit(key_mgr)
-                    has_unoptimized_relational_guard |= (
-                        child_has_unoptimized_relational_guard
-                    )
-                if val_mgr is not None:
-                    (
-                        child_tag_safe_roots,
-                        child_has_unoptimized_relational_guard,
-                    ) = visit(val_mgr)
-                    tag_safe_roots.extend(child_tag_safe_roots)
-                    has_unoptimized_relational_guard |= (
-                        child_has_unoptimized_relational_guard
-                    )
-
-            if has_unoptimized_relational_guard:
-                return tag_safe_roots, has_unoptimized_relational_guard
-
-            is_subtree_tag_safe = ordered_dict_tag_safe(node)
-            for key_mgr, val_mgr in node.get_key_value_managers().values():
-                if key_mgr:
-                    is_subtree_tag_safe &= key_mgr.is_tag_safe()
-
-                if val_mgr:
-                    is_subtree_tag_safe &= val_mgr.is_tag_safe()
-
-            if is_subtree_tag_safe:
-                node.mark_tag_safe()
-            return tag_safe_roots, has_unoptimized_relational_guard
-
-        def visit_manager(node: GuardManager) -> tuple[list[GuardManager], bool]:
-            if isinstance(node, DictGuardManager):
-                raise AssertionError(
-                    f"Expected non-DictGuardManager node, got {type(node)}"
-                )
-
-            # Collect the subtree tag safe roots
-            tag_safe_roots = []
-            has_unoptimized_relational_guard = node.has_unoptimized_relational_guard()
-            for child_mgr in node.get_child_managers():
-                (
-                    child_tag_safe_roots,
-                    child_has_unoptimized_relational_guard,
-                ) = visit(child_mgr)
-                tag_safe_roots.extend(child_tag_safe_roots)
-                has_unoptimized_relational_guard |= (
-                    child_has_unoptimized_relational_guard
-                )
-
-            if has_unoptimized_relational_guard:
-                return tag_safe_roots, has_unoptimized_relational_guard
-
-            if node.is_guarded_value_immutable():
-                # If the node guards a tensor, mark it tag safe only if there
-                # are no accessors. Presence of accessors means presence of
-                # symbolic shape guards.
-                if issubclass(node.get_type_of_guarded_value(), torch.Tensor):
-                    if node.has_no_accessors():
-                        node.mark_tag_safe()
-                elif any(
-                    a.repr() == "PythonLambdaGuardAccessor"
-                    for a in node.get_accessors()
-                ):
-                    # PythonLambdaGuardAccessor produces ephemeral objects
-                    # (e.g., ___from_numpy converts np.float64 to a temporary
-                    # tensor). These must not be stashed by the tag-safe
-                    # recording pass since they are freed after each check.
-                    pass
-                else:
-                    node.mark_tag_safe()
-            elif issubclass(node.get_type_of_guarded_value(), dict):
-                accessors = node.get_accessors()
-                child_mgrs = node.get_child_managers()
-                is_subtree_tag_safe = all(
-                    isinstance(accessor, DictGetItemGuardAccessor) and mgr.is_tag_safe()
-                    for accessor, mgr in zip(accessors, child_mgrs)
-                ) and ordered_dict_tag_safe(node)
-                if is_subtree_tag_safe:
-                    node.mark_tag_safe()
-            elif issubclass(node.get_type_of_guarded_value(), torch.nn.Module):
-                is_subtree_tag_safe = check_tag_safety(
-                    node, (GetGenericDictGuardAccessor, TypeGuardAccessor)
-                )
-                if is_subtree_tag_safe:
-                    node.mark_tag_safe()
-                    # Return the current node as tag safe root, discarding the
-                    # subtree tag safe roots.
-                    return [node], has_unoptimized_relational_guard
-            elif (
-                node.get_type_of_guarded_value()
-                in (
-                    types.FunctionType,
-                    types.MethodType,
-                    staticmethod,
-                    classmethod,
-                )
-                and config.assume_dunder_attributes_remain_unchanged
-            ):
-                # Assumption: callers will not reassign the attributes
-                #   func.__code__, func.__closure__, func.__defaults__, or func.__kwdefaults__.
-                # Mutating the objects those attributes point to is fine;
-                # rebinding the attribute itself is not.
-                # Example ─ allowed:   foo.__defaults__[0].bar = 99
-                #          forbidden: foo.__defaults__ = (3, 4)
-                is_subtree_tag_safe = check_tag_safety(
-                    node,
-                    (
-                        CodeGuardAccessor,
-                        ClosureGuardAccessor,
-                        FuncDefaultsGuardAccessor,
-                        FuncKwDefaultsGuardAccessor,
-                        GetAttrGuardAccessor,
-                    ),
-                )
-
-                for accessor in node.get_accessors():
-                    if isinstance(accessor, GetAttrGuardAccessor):
-                        is_subtree_tag_safe &= (
-                            accessor.get_attr_name() in dunder_attrs_assumed_constants
-                        )
-
-                if is_subtree_tag_safe:
-                    node.mark_tag_safe()
-            elif issubclass(node.get_type_of_guarded_value(), types.CellType):
-                is_subtree_tag_safe = check_tag_safety(node, (GetAttrGuardAccessor,))
-
-                is_subtree_tag_safe &= all(
-                    isinstance(accessor, GetAttrGuardAccessor)
-                    and accessor.get_attr_name() == "cell_contents"
-                    for accessor in node.get_accessors()
-                )
-                if is_subtree_tag_safe:
-                    node.mark_tag_safe()
-            elif (
-                issubclass(node.get_type_of_guarded_value(), tuple)
-                and node.get_source().endswith(dunder_attrs_assumed_constants)
-                and config.assume_dunder_attributes_remain_unchanged
-            ):
-                # We trust tuples obtained from a function's __closure__ or
-                # __defaults__. Any *other* tuple-valued attribute can be
-                # silently replaced—for example:
-                #
-                #     foo.bar = (1, 2)      # original
-                #     foo.bar = (3, 4)      # rebinding that our dict-tag optimisation won't see
-                #
-                # Therefore only tuples from __closure__ / __defaults__ participate in the
-                # recursive-dict-tag optimization; all others are ignored.
-                is_subtree_tag_safe = check_tag_safety(
-                    node, (TupleGetItemGuardAccessor,)
-                )
-                if is_subtree_tag_safe:
-                    node.mark_tag_safe()
-            elif issubclass(node.get_type_of_guarded_value(), type):
-                is_subtree_tag_safe = check_tag_safety(
-                    node, (TypeDictGuardAccessor, TypeMROGuardAccessor)
-                )
-                if is_subtree_tag_safe:
-                    node.mark_tag_safe()
-
-            return tag_safe_roots, has_unoptimized_relational_guard
-
-        def visit(node: GuardManager) -> tuple[list[GuardManager], bool]:
-            if node is None:
-                return [], False
-            if isinstance(node, DictGuardManager):
-                return visit_dict_manager(node)
-            return visit_manager(node)
-
-        tag_safe_roots, _ = visit(self.root)
-        for node in tag_safe_roots:
-            if issubclass(node.get_type_of_guarded_value(), torch.nn.Module):
-                node.mark_tag_safe_root()
-
-    def populate_diff_guard_manager(self) -> None:
-        self.diff_guard_root = self.clone_with_chosen_sources(self.diff_guard_sources)
-
-        # Ensure that C++ side points to the updated diff guard manager.  A new
-        # GuardManagerWrapper is not cached yet, so this does nothing and the
-        # CacheEntry constructor reads diff_guard_root instead.  On recompiles,
-        # the guard managers already in the cache are updated in place.
-        _update_diff_guard_root_manager(self)
-
-    def clone_with_chosen_sources(
-        self, chosen_sources: OrderedSet[str]
-    ) -> RootGuardManager:
-        def filter_fn(node_mgr: GuardManager) -> bool:
-            return node_mgr.get_source() in chosen_sources
-
-        return self.root.clone_manager(filter_fn)
-
-    def get_guard_lines(self, guard: LeafGuard) -> list[str]:
-        guard_name = guard.__class__.__name__
-        parts = guard.verbose_code_parts()
-        parts = [guard_name + ": " + part for part in parts]
-        return parts
-
-    def get_manager_line(
-        self, guard_manager: GuardManager, accessor_str: str | None = None
-    ) -> str:
-        source = guard_manager.get_source()
-        t = guard_manager.__class__.__name__
-        s = t + ": source=" + source
-        if accessor_str:
-            s += ", " + accessor_str
-        s += f", type={guard_manager.get_type_of_guarded_value()}"
-        s += f", tag_safe=({guard_manager.is_tag_safe()}, {guard_manager.is_tag_safe_root()})"
-        return s
-
-    def construct_dict_manager_string(
-        self, mgr: DictGuardManager, body: IndentedBufferWithPrefix
-    ) -> None:
-        for idx, (key_mgr, val_mgr) in sorted(mgr.get_key_value_managers().items()):
-            body.writeline(f"KeyValueManager pair at index={idx}")
-            with body.indent():
-                if key_mgr:
-                    body.writeline(f"KeyManager: {self.get_manager_line(key_mgr)}")
-                    self.construct_manager_string(key_mgr, body)
-
-                if val_mgr:
-                    body.writeline(f"ValueManager: {self.get_manager_line(val_mgr)}")
-                    self.construct_manager_string(val_mgr, body)
-
-    def construct_manager_string(
-        self, mgr: GuardManager, body: IndentedBufferWithPrefix
-    ) -> None:
-        with body.indent():
-            for guard in mgr.get_leaf_guards():
-                if isinstance(guard, RelationalGuard):
-                    key = tuple(guard.verbose_code_parts())
-                    if key not in self.printed_relational_guards:
-                        self.printed_relational_guards.add(key)
-
-                        body.writelines(self.get_guard_lines(guard))
-                    else:
-                        body.writelines(
-                            [
-                                guard.__class__.__name__,
-                            ]
-                        )
-                else:
-                    body.writelines(self.get_guard_lines(guard))
-
-            # This works for both DictGuardManager and SubclassedDictGuardManager
-            if isinstance(mgr, DictGuardManager):
-                self.construct_dict_manager_string(mgr, body)
-
-            # General case of GuardManager/RootGuardManager
-            for accessor, child_mgr in zip(
-                mgr.get_accessors(), mgr.get_child_managers()
-            ):
-                body.writeline(
-                    self.get_manager_line(child_mgr, f"accessed_by={accessor.repr()}")
-                )
-                self.construct_manager_string(child_mgr, body)
-
-    def __str__(self) -> str:
-        with self._preserve_printed_relational_guards():
-            body = IndentedBufferWithPrefix()
-            body.tabwidth = 1
-            body.writeline("", skip_prefix=True)
-            body.writeline("TREE_GUARD_MANAGER:", skip_prefix=True)
-            body.writeline("RootGuardManager")
-            self.construct_manager_string(self.root, body)
-            if hasattr(self.root, "get_epilogue_lambda_guards"):
-                for guard in self.root.get_epilogue_lambda_guards():
-                    body.writelines(self.get_guard_lines(guard))
-            return body.getvalue()
-
-    def check(self, x: Any) -> bool:
-        return self.root.check(x)
-
-    def check_verbose(self, x: Any) -> GuardDebugInfo:
-        return self.root.check_verbose(x)
-
-    def populate_code_parts_for_debugging(self) -> None:
-        # This should be called when the guard manager is fully populated
-        relational_guards_seen: set[tuple[str, ...]] = set()
-
-        def get_code_parts(leaf_guard: LeafGuard) -> list[str]:
-            code_parts = []
-            for verbose_code_part in leaf_guard.verbose_code_parts():
-                code_part = verbose_code_part.split("#")[0].rstrip()
-                code_parts.append(code_part)
-            return code_parts
-
-        def add_code_parts(guard: LeafGuard) -> None:
-            nonlocal relational_guards_seen
-            if isinstance(guard, RelationalGuard):
-                key = tuple(guard.verbose_code_parts())
-                if key not in relational_guards_seen:
-                    self.code_parts.extend(get_code_parts(guard))
-                    relational_guards_seen.add(key)
-            else:
-                self.code_parts.extend(get_code_parts(guard))
-
-        def visit(mgr: GuardManager) -> None:
-            for guard in mgr.get_leaf_guards():
-                add_code_parts(guard)
-
-            for child_mgr in mgr.get_child_managers():
-                visit(child_mgr)
-
-        visit(self.root)
-        for guard in self.root.get_epilogue_lambda_guards():
-            add_code_parts(guard)
 
 
 def from_numpy(a: Any) -> torch.Tensor:
@@ -1069,10 +501,6 @@ def _get_closure_vars() -> dict[str, object]:
             "inspect": inspect,
         }
     return _CLOSURE_VARS
-
-
-def _ast_unparse(node: ast.AST) -> str:
-    return ast.unparse(node).replace("\n", "")
 
 
 strip_function_call = torch._C._dynamo.strip_function_call
@@ -2353,13 +1781,13 @@ class GuardBuilder(GuardBuilderBase):
             # Epilogue guards are run after all the other guards have finished.
             # If epilogue guards contain a getattr or getitem access, one of the
             # other guards would fail preventing the epilogue guards to run.
-            self.guard_manager.root.add_epilogue_lambda_guard(
+            self.guard_manager.root.add_epilogue_lambda_guard(  # noqa: LAMBDA_GUARD
                 guard_fn,
                 verbose_code_parts,
                 None,
             )
         else:
-            self.guard_manager.root.add_lambda_guard(guard_fn, verbose_code_parts, None)
+            self.guard_manager.root.add_lambda_guard(guard_fn, verbose_code_parts, None)  # noqa: LAMBDA_GUARD
 
     # Warning: use this with care!  This lets you access what the current
     # value of the value you are guarding on is.  You probably don't want
@@ -2735,7 +2163,7 @@ class GuardBuilder(GuardBuilderBase):
 
         code = f"___cow_tensor_matches({self.arg_ref(guard)}, {expected!r})"
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn,
             get_verbose_code_parts(code, guard),
             guard.user_stack,
@@ -2769,7 +2197,7 @@ class GuardBuilder(GuardBuilderBase):
     def NO_TANGENT_MATCH(self, guard: Guard) -> None:
         code = f"___has_no_tangent({self.arg_ref(guard)})"
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             _has_no_tangent, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2900,11 +2328,8 @@ class GuardBuilder(GuardBuilderBase):
 
         # TODO(anijain2305) - Consider this moving this guard to C++
         compare_fn = torch._functorch.pyfunctorch.compare_functorch_state
-
-        def fn(x: object) -> bool:
-            return compare_fn(states)
-
-        self.guard_manager.root.add_lambda_guard(
+        fn = functools.partial(compare_fn, states)
+        self.guard_manager.root.add_lambda_guard_no_args(  # noqa: LAMBDA_GUARD
             fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2964,7 +2389,7 @@ class GuardBuilder(GuardBuilderBase):
         self._set_guard_export_info(guard, code)
         last: list[tuple[tuple[weakref.ref[Any], ...], bool]] = []
 
-        def fn(x: object) -> bool:
+        def fn() -> bool:
             hooks = get_hooks()
             if not are_inline_hooks(hooks):
                 return hooks_fingerprint is None
@@ -2979,7 +2404,7 @@ class GuardBuilder(GuardBuilderBase):
             last[:] = [(tuple(weakref.ref(h) for h in hooks), result)]
             return result
 
-        self.guard_manager.root.add_lambda_guard(
+        self.guard_manager.root.add_lambda_guard_no_args(  # noqa: LAMBDA_GUARD
             fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -3041,7 +2466,7 @@ class GuardBuilder(GuardBuilderBase):
                 return x.__tensor_flatten__()[1] == original_metadata
 
         global_name = f"___check_metadata_{id(metadata_checker)}_c{CompileContext.current_compile_id()}"
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             metadata_checker,
             get_verbose_code_parts(global_name, guard, recompile_hint=reason),
             guard.user_stack,
@@ -3060,7 +2485,7 @@ class GuardBuilder(GuardBuilderBase):
             return check_dtensor_spec(x, expected)
 
         code = f"__dtensor_spec_{id(guard_fn)}"
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -3081,7 +2506,7 @@ class GuardBuilder(GuardBuilderBase):
             return check_opaque_obj(x, original_values)
 
         global_name = f"___check_opaque_guard_fn_{id(opaque_guard_checker)}_c{CompileContext.current_compile_id()}"
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             opaque_guard_checker,
             get_verbose_code_parts(global_name, guard),
             guard.user_stack,
@@ -3233,7 +2658,7 @@ class GuardBuilder(GuardBuilderBase):
 
         relation = "==" if expected else "!="
         code = f"{ref} {relation} ___get_current_stream(torch.device('{device_type}'))"
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
         self._set_guard_export_info(guard, [code])
@@ -3289,7 +2714,7 @@ class GuardBuilder(GuardBuilderBase):
             # pyrefly: ignore[bad-argument-type, no-matching-overload]
             return base_type(x) == base_value
 
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             check_fn,
             get_verbose_code_parts(code, guard),
             guard.user_stack,
@@ -3406,7 +2831,7 @@ class GuardBuilder(GuardBuilderBase):
             f"{expected.qualified_name()})"
         )
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -3434,7 +2859,7 @@ class GuardBuilder(GuardBuilderBase):
             f"{expected.receiver.__module__}.{expected.receiver.__qualname__}.{expected.name})"
         )
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -3566,7 +2991,7 @@ class GuardBuilder(GuardBuilderBase):
 
         code = [f"___normalize_count_iter({ref}) == {normalized_count_iter}"]
         self._set_guard_export_info(guard, code)
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -3591,7 +3016,7 @@ class GuardBuilder(GuardBuilderBase):
 
         code = [f"___list_reverseiterator_len({ref}) == {length}"]
         self._set_guard_export_info(guard, code)
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -3829,16 +3254,8 @@ class GuardBuilder(GuardBuilderBase):
         annotation = output_graph.fx_annotation
         code = [f"torch.fx.traceback._get_current_annotation() == {annotation!r}"]
         self._set_guard_export_info(guard, code)
-
-        get_annotation = torch.fx.traceback._get_current_annotation
-
-        # If == raises (e.g. multi-element tensor values), LAMBDA_GUARD treats it
-        # as a guard failure, so the frame recompiles.
-        def fn(x: object) -> bool:
-            return get_annotation() == annotation
-
-        self.guard_manager.root.add_lambda_guard(
-            fn, get_verbose_code_parts(code, guard), guard.user_stack
+        self.guard_manager.root.add_fx_annotation_guard(
+            annotation, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
     # Global state guard — not source-specific, checked separately at runtime.
@@ -4437,108 +3854,6 @@ class GuardBuilder(GuardBuilderBase):
         )
 
 
-# Common Sub-Expression Elimination for Python expressions.
-#
-# There are 2 steps to this pass:
-#     1. Count the frequency of each sub-expression (i.e. inner
-#        node in the AST tree)
-#
-#     2. Replace those that occur more than once by a fresh variable 'v'.
-#        'v' will be defined in the 'preface' list (output argument to
-#        'NodeTransformer')
-#
-# NB: the use of 'ast.unparse' while visiting the nodes makes this pass
-# quadratic on the depth of the tree.
-#
-# NB: this pass creates a new variable for each AST node that is repeated
-# more than 'USE_THRESHOLD'. e.g. if 'a.b.c.d' is used 10 times, 'a.b.c'
-# and 'a.b' are also used 10 times. So, there will be a new variable for
-# each of them.
-class PyExprCSEPass:
-    # Maximum number of times a given expression can be used without being
-    # replaced by a fresh variable.
-    USE_THRESHOLD = 1
-
-    # Ad-Hoc: AST nodes this pass focuses on.
-    ALLOWED_NODE_TYPES = (ast.Attribute, ast.Call, ast.Subscript)
-
-    @dataclasses.dataclass
-    class Config:
-        expr_count: dict[str, int]
-        expr_to_name: dict[str, str]
-
-    class ExprCounter(ast.NodeVisitor):
-        def __init__(self, config: PyExprCSEPass.Config) -> None:
-            self._config = config
-
-        def visit(self, node: ast.AST) -> None:
-            if isinstance(node, PyExprCSEPass.ALLOWED_NODE_TYPES):
-                self._config.expr_count[_ast_unparse(node)] += 1
-            super().visit(node)
-
-    class Replacer(ast.NodeTransformer):
-        def __init__(
-            self,
-            config: PyExprCSEPass.Config,
-            gen_name: Callable[[], str],
-        ) -> None:
-            super().__init__()
-            self._config = config
-            self._gen_name = gen_name
-            self.preface: list[str] = []
-
-        def visit(self, node: ast.AST) -> Any:
-            if isinstance(node, PyExprCSEPass.ALLOWED_NODE_TYPES):
-                expr = _ast_unparse(node)
-
-                # Replacement only occurs if a given expression is used more
-                # than once.
-                if self._config.expr_count[expr] > PyExprCSEPass.USE_THRESHOLD:
-                    if expr not in self._config.expr_to_name:
-                        # Parent 'visit' is called so that we CSE the inner expressions first.
-                        #
-                        # The resulting expression is used as right-hand-side of the variable
-                        # assignment. i.e. we are CSE-ing the children before the parents.
-                        #
-                        # Indexing still uses the old 'node', since that's what was counted
-                        # by the 'NodeVisitor'.
-                        node_ = super().visit(node)
-                        expr_ = _ast_unparse(node_)
-                        var_name = self._gen_name()
-                        self.preface.append(f"{var_name} = {expr_}")
-                        self._config.expr_to_name[expr] = var_name
-                    else:
-                        var_name = self._config.expr_to_name[expr]
-                    return ast.Name(var_name, ast.Load())
-
-            return super().visit(node)
-
-    def __init__(self) -> None:
-        self._counter = 0
-        self._config = self.Config(
-            expr_count=collections.defaultdict(lambda: 0), expr_to_name={}
-        )
-
-    def _new_var(self, prefix: str = "_var") -> str:
-        name = f"{prefix}{self._counter}"
-        self._counter += 1
-        return name
-
-    def count(self, exprs: list[str]) -> None:
-        counter = self.ExprCounter(self._config)
-        for e in exprs:
-            try:
-                counter.visit(ast.parse(e))
-            except SyntaxError as ex:
-                log.exception("Failed to visit expr at line %s.\n%s", ex.lineno, e)
-                raise
-
-    def replace(self, expr: str) -> tuple[list[str], str]:
-        replacer = self.Replacer(self._config, self._new_var)
-        new_node = replacer.visit(ast.parse(expr))
-        return replacer.preface, _ast_unparse(new_node)
-
-
 def must_add_nn_module_guards(guard: Guard) -> bool:
     # For config.guard_nn_modules=False, we can skip all the guards that
     # originate from inside of nn module except for a few categories.
@@ -4551,15 +3866,6 @@ def must_add_nn_module_guards(guard: Guard) -> bool:
             and guard.create_fn is GuardBuilder.NN_MODULE
         )
     )
-
-
-class DeletedGuardManagerWrapper(GuardManagerWrapper):
-    def __init__(self, reason: str) -> None:
-        super().__init__()
-        self.invalidation_reason = reason
-
-    def populate_diff_guard_manager(self) -> None:
-        self.diff_guard_root = None
 
 
 @dataclasses.dataclass
@@ -6579,58 +5885,6 @@ class CheckFunctionManager:
         return None
 
 
-def build_guard_function(code_parts: list[str], closure_args: str) -> tuple[str, str]:
-    from torch.utils._indented_buffer import IndentedBuffer
-
-    csepass = PyExprCSEPass()
-    try:
-        csepass.count(code_parts)
-
-        def replace(expr: str) -> tuple[list[str], str]:
-            return csepass.replace(expr)
-
-    except RecursionError:
-        # If we hit recursion limits during CSE analysis, fall back to a no-op replace function
-        # This can happen with extremely complex guard expressions
-        def replace(expr: str) -> tuple[list[str], str]:
-            return [], expr
-
-    # Generate the inner body of the guard function.
-    # i.e. if-chain of the guard expressions.
-    guard_body = IndentedBuffer()
-    for expr in code_parts:
-        preface, expr = replace(expr)
-        guard_body.writelines(preface)
-        guard_body.writeline(f"if not ({expr}):")
-        with guard_body.indent():
-            guard_body.writeline("return False")
-
-    # Wrap the inner body into the actual guard function.
-    guard = IndentedBuffer()
-    guard.writeline("def guard(L):")
-    with guard.indent():
-        guard.splice(guard_body)
-        guard.writeline("return True")
-
-    # Wrap the whole guard function into another function
-    # with the closure variables.
-    make_guard_fn = IndentedBuffer()
-    make_guard_fn.writeline(f"def ___make_guard_fn({closure_args}):")
-    with make_guard_fn.indent():
-        make_guard_fn.splice(guard)
-        make_guard_fn.writeline("return guard")
-
-    return guard_body.getvalue(), make_guard_fn.getvalue()
-
-
-def is_recompiles_enabled() -> bool:
-    return torch._logging._internal.log_state.is_artifact_enabled("recompiles")
-
-
-def is_recompiles_verbose_enabled() -> bool:
-    return torch._logging._internal.log_state.is_artifact_enabled("recompiles_verbose")
-
-
 # this will only be used if cpp guards are disabled
 def make_torch_function_mode_stack_guard(
     initial_stack: list[torch.overrides.TorchFunctionMode],
@@ -6650,348 +5904,6 @@ def make_torch_function_mode_stack_guard(
         return True
 
     return check_torch_function_mode_stack
-
-
-Scope = TypeAliasType("Scope", dict[str, object])
-
-
-def recompilation_reason_for_no_tensor_aliasing_guard(
-    guard_manager: GuardManagerWrapper, scope: Scope
-) -> list[str]:
-    if guard_manager.global_scope is None:
-        raise AssertionError("guard_manager.global_scope must not be None")
-    global_scope = dict(guard_manager.global_scope)
-    ids_to_source = collections.defaultdict(list)
-    source_eval_failures: list[str] = []
-    cache: dict[Source, Any] = {}
-    for tensor_source in guard_manager.no_tensor_aliasing_sources:
-        tensor_source_name = tensor_source.name
-        global_scope["__compile_source__"] = tensor_source_name
-        try:
-            tensor = tensor_source.get_value(
-                global_scope,
-                dict(scope),
-                cache,
-                on_error=_raise_if_unavailable_guard_source,
-            )
-        except _GuardSourceLookupError as e:
-            # The compiled source path may no longer exist after container
-            # structure or object type changes; keep explaining other sources.
-            error = e.error
-            source_eval_failures.append(
-                f"{tensor_source_name} ({type(error).__name__}: {error})"
-            )
-            continue
-        tensor_id = id(tensor)
-        ids_to_source[tensor_id].append(tensor_source_name)
-
-    duplicate_tensors = [
-        f"{ids_to_source[key]}" for key in ids_to_source if len(ids_to_source[key]) > 1
-    ]
-
-    reasons: list[str] = []
-    if duplicate_tensors:
-        reason = ", ".join(duplicate_tensors)
-        reasons.append(f"Duplicate tensors found: {reason}")
-    if source_eval_failures:
-        reason = ", ".join(source_eval_failures)
-        reasons.append(
-            "NO_TENSOR_ALIASING guard source(s) no longer evaluate: " + reason
-        )
-    if not reasons:
-        reasons.append("NO_TENSOR_ALIASING guard failed")
-    return reasons
-
-
-def strip_local_scope(s: str) -> str:
-    """
-    Replace occurrences of L[...] with just the inner content.
-    Handles both single and double quotes.
-
-    This is to generate user friendly recompilation messages.
-    """
-    import re
-
-    pattern = r"L\[\s*['\"](.*?)['\"]\s*\]"
-    return re.sub(pattern, r"\1", s)
-
-
-def format_user_stack_trace(
-    user_stack: traceback.StackSummary | None,
-) -> str:
-    """
-    Format the user stack trace for display in guard failure messages.
-
-    Returns a formatted string representation of the stack trace,
-    or an empty string if no user stack is available.
-    """
-    if user_stack is None or len(user_stack) == 0:
-        return ""
-
-    lines: list[str] = []
-    for frame in user_stack:
-        filename = frame.filename
-        lineno = frame.lineno
-        name = frame.name
-        source_line = frame.line.strip() if frame.line else ""
-        lines.append(f'  File "{filename}", line {lineno}, in {name}')
-        if source_line:
-            lines.append(f"    {source_line}")
-    return "\n".join(lines)
-
-
-def describe_backend(backend: Callable[..., object] | None) -> str:
-    """Return a human-readable string describing a backend callable for debugging."""
-    if backend is None:
-        return "None"
-
-    # _TorchCompileWrapper is the internal wrapper created by torch.compile().
-    # It has structured fields that are more informative than generic introspection.
-    from torch import _TorchCompileWrapper
-
-    if isinstance(backend, _TorchCompileWrapper):
-        details = f"compiler={backend.compiler_name!r}, dynamic={backend.dynamic!r}"
-        if backend.kwargs:
-            details += f", kwargs={backend.kwargs!r}"
-        return f"_TorchCompileWrapper({details}) (id={id(backend):#x})"
-
-    actual = backend
-    prefix = ""
-    if isinstance(actual, functools.partial):
-        prefix = "functools.partial wrapping "
-        actual = actual.func
-
-    qualname = getattr(actual, "__qualname__", None)
-    module = getattr(actual, "__module__", None)
-
-    if qualname and module:
-        name = f"{module}.{qualname}"
-    elif qualname:
-        name = qualname
-    elif hasattr(actual, "__name__"):
-        name = actual.__name__
-    else:
-        name = type(actual).__name__
-
-    code = getattr(actual, "__code__", None)
-    location = (
-        f" defined at {code.co_filename}:{code.co_firstlineno}"
-        if code is not None
-        else ""
-    )
-
-    return f"{prefix}{name}{location} (id={id(backend):#x})"
-
-
-def get_guard_fail_reason_helper(
-    guard_manager: GuardManagerWrapper,
-    f_locals: dict[str, object],
-    compile_id: CompileId | None,
-    backend: Callable[..., object] | None,
-    cache_entry_backend: Callable[..., object] | None = None,
-) -> str:
-    """
-    Return the reason why `guard_manager` failed.
-    Updates `guard_failures` with the generated reason.
-    Only the first failed check of guard_manager is reported.
-    """
-
-    if guard_manager.global_scope is None:
-        raise AssertionError("guard_manager.global_scope must not be None")
-    if guard_manager.closure_vars is None:
-        raise AssertionError("guard_manager.closure_vars must not be None")
-    scope = {"L": f_locals, "G": guard_manager.global_scope["G"]}
-    scope.update(guard_manager.closure_vars)
-    reasons: list[str] = []
-
-    no_tensor_aliasing_check_failed = False
-
-    verbose_code_parts: list[str] = []
-    guard_debug_info = guard_manager.check_verbose(f_locals)
-    user_stack_str = ""
-
-    # For test_export_with_map_cond, the check_verbose fail even without the
-    # C++ guard manager. We need to fix the issue to remove the comment.
-    # assert not guard_debug_info.result
-    if not guard_debug_info.result:
-        verbose_code_parts = guard_debug_info.verbose_code_parts
-        # verbose_code_parts is either the actual reason (e.g. in case of
-        # TENSOR_MATCH) or it could be a list of verbose_code_part that we
-        # passed to the leaf guard at construction time. If its a list, we
-        # walk through this list and find the guard that failed. This is
-        # very important for symbolic shape guards which are currently
-        # installed as a lambda guard and can encompass a long list of code_parts.
-
-        if len(verbose_code_parts) == 1:
-            if "Duplicate tensor found" in verbose_code_parts[0]:
-                no_tensor_aliasing_check_failed = True
-            else:
-                reasons = verbose_code_parts
-                verbose_code_parts = []
-
-        # Format user stack trace if available and recompile logging is enabled
-        if guard_debug_info.user_stack:
-            user_stack_str = format_user_stack_trace(guard_debug_info.user_stack)
-    elif cache_entry_backend != backend:
-        # None of the guard entries failed - a backend match issue
-        cached_desc = describe_backend(cache_entry_backend)
-        new_desc = describe_backend(backend)
-        reason = (
-            f"BACKEND_MATCH failure: torch.compile detected different backend callables."
-            f" Cached backend: {cached_desc}."
-            f" New backend: {new_desc}."
-            " If this is unexpected, wrap your backend in functools.partial (or reuse the"
-            " same cached backend) to avoid creating a new backend function each time."
-            " More details: https://github.com/pytorch/pytorch/issues/168373"
-        )
-        reasons.append(reason)
-    else:
-        # Unexpected recompilation - points to a bug
-        reason = (
-            "Unexpected recompilation: runtime guards failed even though they passed"
-            " during recompilation-reason analysis."
-            " Please open an issue with a minimal repro:"
-            " https://github.com/pytorch/pytorch"
-        )
-        reasons.append(reason)
-
-    if no_tensor_aliasing_check_failed:
-        reasons = recompilation_reason_for_no_tensor_aliasing_guard(
-            guard_manager, scope
-        )
-    else:
-        for part in verbose_code_parts:
-            global_scope = dict(guard_manager.global_scope)
-            global_scope["__compile_source__"] = part
-            with report_compile_source_on_error():
-                try:
-                    fail_reason = eval(part, global_scope, scope)
-                except Exception:
-                    if is_recompiles_verbose_enabled():
-                        continue
-                    else:
-                        raise
-            # Only ___check_tensors knows how to return a fancy fail reason;
-            # for everything else we just report the code that failed
-
-            if isinstance(fail_reason, bool) and not fail_reason:
-                fail_reason = part
-            if isinstance(fail_reason, str):
-                reasons.append(fail_reason)
-                if not is_recompiles_verbose_enabled():
-                    break
-
-    # Build reason string - simple format for normal logging
-    # Use singular "reason" when there's only one, plural "reasons" for multiple
-    if len(reasons) == 1:
-        reason_str = f"{compile_id}: {reasons[0]}"
-    else:
-        reason_str = f"{compile_id}: " + "; ".join(reasons)
-    if user_stack_str:
-        reason_str += f"\nUser stack trace:\n{user_stack_str}"
-    return strip_local_scope(reason_str)
-
-
-def get_guard_fail_reason(
-    guard_manager: GuardManagerWrapper,
-    code: types.CodeType,
-    f_locals: dict[str, object],
-    compile_id: CompileId,
-    backend: Callable[..., object],
-    skip_logging: bool = False,
-    cache_entry_backend: Callable[..., object] | None = None,
-) -> str:
-    if isinstance(guard_manager, DeletedGuardManagerWrapper):
-        return f"{compile_id}: {guard_manager.invalidation_reason}"
-    reason_str = get_guard_fail_reason_helper(
-        guard_manager, f_locals, compile_id, backend, cache_entry_backend
-    )
-    # A reset clears orig_code_map, and can run after a compile but before its
-    # entry is cached, leaving the entry with nothing to attribute it to.
-    orig_code = orig_code_map.get(code)
-    if skip_logging or orig_code is None:
-        return reason_str
-    guard_failures[orig_code].append(reason_str)
-
-    try:
-        if guard_manager.guard_fail_fn is not None:
-            guard_manager.guard_fail_fn(
-                GuardFail(reason_str or "unknown reason", orig_code)
-            )
-    except Exception:
-        log.exception(
-            "Failure in guard_fail_fn callback - raising here will cause a NULL Error on guard eval",
-        )
-
-    return reason_str
-
-
-def get_and_maybe_log_recompilation_reasons(
-    cache_entries: list[CacheEntry],
-    frame: DynamoFrameType,
-    backend: Callable[..., object],
-    skip_logging: bool = False,
-) -> list[str]:
-    """
-    Return the list of guard failure reasons using cache entries.
-    Logs the recompilation reason if `recompiles` logging is enabled.
-    Raises a RecompileError if `config.error_on_recompile` is enabled.
-    """
-    # pyrefly: ignore [implicit-any]
-    reasons = []
-    for cache_entry in cache_entries:
-        reason = get_guard_fail_reason(
-            cache_entry.guard_manager,
-            cache_entry.code,
-            frame.f_locals,
-            cache_entry.compile_id,
-            backend,
-            skip_logging,
-            cache_entry.backend,
-        )
-        if reason:
-            reasons.append(reason)
-
-    code = frame.f_code
-
-    if skip_logging:
-        return reasons
-    # at least one of "recompiles" or "recompiles_verbose" is enabled
-    do_recompiles_log = is_recompiles_enabled() or is_recompiles_verbose_enabled()
-
-    if do_recompiles_log or config.error_on_recompile:
-        if is_recompiles_verbose_enabled():
-            failures = "\n\n".join(
-                f"guard {i} failures:\n" + textwrap.indent(reason, "- ")
-                for i, reason in enumerate(reasons)
-            )
-        else:
-            failures = textwrap.indent("\n".join(reasons), "- ")
-        guard_failure_details = (
-            f"triggered by the following guard failure(s):\n{failures}"
-        )
-        message = (
-            f"Recompiling function {code.co_name} in {code.co_filename}:{code.co_firstlineno}\n"
-            f"{textwrap.indent(guard_failure_details, '    ')}"
-        )
-        if do_recompiles_log:
-            if is_recompiles_verbose_enabled():
-                recompiles_verbose_log.debug(message)
-            else:
-                recompiles_log.debug(message)
-        if config.error_on_recompile:
-            raise exc.RecompileError(message)
-
-    torch._logging.trace_structured(
-        "artifact",
-        metadata_fn=lambda: {
-            "name": "recompile_reasons",
-            "encoding": "json",
-        },
-        payload_fn=lambda: reasons[0] if len(reasons) == 1 else reasons,
-    )
-
-    return reasons
 
 
 def update_diff_guard_managers_for_existing_cache_entries(
